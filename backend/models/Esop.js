@@ -7,19 +7,38 @@ const EsopSchema = new mongoose.Schema({
     ref: "User",
     required: true 
   },
+
+  // Identification
+  ticker: String,
+  company: String,
+
+  // Dates
   grantDate: Date,
-  exercisePrice: Number,
+  vestingStartDate: Date,
+  vestingEndDate: Date,
   vestingSchedule: String,
   expirationDate: Date,
+  exerciseDate: Date,
+
+  // Quantities
   totalGrants: Number,
+  quantity: Number,
   vested: Number,
   unvested: Number,
   exercised: Number,
-  ticker: String,
+
+  // Pricing
+  strikePrice: Number,
+  exercisePrice: Number,
+  avgStockPrice: Number,
+  currentPrice: Number,
+  fmv: Number,
+  price: Number, // legacy fallback
+  salePrice: Number,
+  saleDate: Date,
+
+  // Classification & status
   type: { type: String, default: "ISO" },
-  quantity: Number,
-  price: Number,
-  exerciseDate: Date,
   status: { type: String, default: "Not exercised" },
   notes: String
 }, { timestamps: true });

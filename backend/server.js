@@ -10,6 +10,7 @@ const { securityHeaders, generalLimiter } = require('./middleware/security');
 const { sanitizeInput } = require('./middleware/auth');
 const connectDB = require("./config/db");
 const routes = require("./routes");
+const reportRoutes = require("./routes/reportRoutes");
 const { ApolloServer } = require("@apollo/server");
 const { expressMiddleware } = require("@apollo/server/express4");
 const typeDefs = require("./graphql/schema");
@@ -155,6 +156,7 @@ async function startApolloServer() {
 startApolloServer().then(() => {
   // 7) Use Routes
   app.use("/", routes);
+  app.use("/api/reports", reportRoutes);
 
   // 8) Global Error Handler (must be last middleware)
   const errorHandler = require('./middleware/errorHandler');

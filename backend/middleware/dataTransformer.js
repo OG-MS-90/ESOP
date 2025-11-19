@@ -23,7 +23,12 @@ const transformEsopData = (req, res, next) => {
           vested: Number(record.vested || 0),
           unvested: Number(record.unvested || 0),
           exercised: Number(record.exercised || 0),
+          quantity: Number(record.quantity || record.totalGrants || 0),
+          strikePrice: Number(record.strikePrice || 0),
           exercisePrice: Number(record.exercisePrice || 0),
+          avgStockPrice: Number(record.avgStockPrice || 0),
+          currentPrice: Number(record.currentPrice || 0),
+          fmv: Number(record.fmv || 0),
           // Add any computed fields if needed
         };
       });

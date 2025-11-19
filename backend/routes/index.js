@@ -5,6 +5,7 @@ const authRoutes = require("./authRoutes");
 const csvRoutes = require("./csvRoutes");
 const stockRoutes = require("./stockRoutes");
 const financialRoutes = require("./financialRoutes");
+const analyticsRoutes = require("./analyticsRoutes");
 
 // /auth -> Google/GitHub OAuth routes
 router.use("/auth", authRoutes);
@@ -17,5 +18,8 @@ router.use("/stock", stockRoutes);
 
 // /financial -> Financial planning routes
 router.use("/financial", financialRoutes);
+
+// /analytics -> ESOP Analytics Engine v2.0
+router.use("/analytics", analyticsRoutes);
 
 module.exports = router;

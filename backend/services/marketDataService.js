@@ -18,6 +18,50 @@ const fmp = axios.create({
 const cache = new Map();
 const CACHE_TTL_MS = 1000 * 60 * 5; // 5 minutes
 
+const MARKET_PERFORMER_SYMBOLS = {
+  us: {
+    equities: ['AAPL', 'MSFT', 'NVDA', 'META', 'VTI'],
+    bonds: ['IEF', 'TLT', 'BND', 'LQD'],
+    etfs: ['QQQ', 'XLK', 'XLV', 'SMH'],
+    commodities: ['GC=F', 'SI=F', 'CL=F', 'NG=F'],
+    tradingAlgos: ['TQQQ', 'UPRO', 'QLD'],
+  },
+  india: {
+    equities: ['RELIANCE.NS', 'INFY.NS', 'HDFCBANK.NS', 'TCS.NS', 'LT.NS'],
+    bonds: ['GILT5Y.NS', 'JUNIORBEES.NS', 'LIQUIDBEES.NS'],
+    etfs: ['NIFTYBEES.NS', 'BANKBEES.NS', 'MIDCAPETF.NS'],
+    commodities: ['GOLD.NS', 'SILVER.NS', 'COPPER.NS'],
+    tradingAlgos: ['MON100.NS', 'MOMENTUM.NS', 'ALPHA50.NS'],
+  },
+};
+
+const SYMBOL_LABELS = {
+  'GC=F': 'Gold Futures',
+  'SI=F': 'Silver Futures',
+  'CL=F': 'Crude Oil Futures',
+  'NG=F': 'Natural Gas Futures',
+  'GILT5Y.NS': 'India 5Y Gilt ETF',
+  'JUNIORBEES.NS': 'Nippon India Junior BeES',
+  'LIQUIDBEES.NS': 'Liquid BeES',
+  'NIFTYBEES.NS': 'Nippon India Nifty BeES',
+  'BANKBEES.NS': 'Nippon India Bank BeES',
+  'MIDCAPETF.NS': 'Motilal Oswal Midcap ETF',
+  'GOLD.NS': 'Gold ETF (India)',
+  'SILVER.NS': 'Silver ETF (India)',
+  'COPPER.NS': 'Copper ETF (India)',
+  'MON100.NS': 'Motilal Nasdaq 100 ETF',
+  'MOMENTUM.NS': 'ICICI Momentum ETF',
+  'ALPHA50.NS': 'Nippon Alpha 50 ETF',
+};
+
+const CATEGORY_LABELS = {
+  equities: 'Equities',
+  bonds: 'Bonds & Debt',
+  etfs: 'ETF Momentum',
+  commodities: 'Commodities',
+  tradingAlgos: 'High-Beta / Algo Plays',
+};
+
 function buildCacheKey(type, payload) {
   return `${type}:${JSON.stringify(payload)}`;
 }
@@ -178,16 +222,35 @@ async function getInflationRate(region) {
   return region === 'india' ? 6.0 : 3.5;
 }
 
-// Calculation functions remain the same
+/**
+ * UNIFIED INVESTMENT-BASED PnL MODEL
+ * PRD Version 1.0 - Approved Model A
+ * 
+ * Core Principles:
+ * 1. PnL = (current_price OR sale_price - exercise_price) × quantity
+ * 2. Unrealized PnL CAN be negative (allows downside)
+ * 3. Realized PnL ONLY from actual sales (not mark-to-market on exercised)
+ * 4. Cost basis = exercise_price × quantity
+ * 5. No intrinsic value calculations
+ * 
+ * Status Handling:
+ * - Vested/Unvested: unrealized PnL (current - exercise) × vested_qty
+ * - Exercised (not sold): unrealized PnL (current - exercise) × qty
+ * - Sold: realized PnL (sale_price - exercise) × qty
+ */
 function calculatePortfolioPerformance(holdings, quotes) {
   let totalValue = 0;
   let totalCost = 0;
+  let totalUnrealizedPnL = 0;  // Can be positive OR negative
+  let totalRealizedPnL = 0;    // Only from actual sales
   const symbolPerformance = {};
 
   (holdings || []).forEach((holding) => {
     const ticker = holding.ticker;
     const shares = holding.vested || 0;
-    const exercisePrice = holding.exercisePrice || 0;
+    const status = holding.status || 'Vested';
+    const exercisePrice = holding.exercisePrice || holding.strikePrice || 0;
+    const salePrice = holding.salePrice || null;  // Only set if actually sold
 
     if (ticker && quotes[ticker] && shares > 0) {
       const quote = quotes[ticker];
@@ -195,14 +258,43 @@ function calculatePortfolioPerformance(holdings, quotes) {
       const previousClose = Number(quote.previousClose || currentPrice);
 
       const value = currentPrice * shares;
-      const cost = exercisePrice * shares;
-      const pnl = value - cost;
-      const pnlPercentage = cost > 0 ? (pnl / cost) * 100 : 0;
       const dayChange = (currentPrice - previousClose) * shares;
-      const dayChangePercentage = previousClose > 0 ? ((currentPrice - previousClose) / previousClose) * 100 : 0;
+      const dayChangePercentage = previousClose > 0 
+        ? ((currentPrice - previousClose) / previousClose) * 100 
+        : 0;
+
+      let cost = exercisePrice * shares;  // Always track cost basis
+      let realizedPnL = 0;
+      let unrealizedPnL = 0;
+      let pnl = 0;
+      let pnlPercentage = 0;
+
+      // UNIFIED MODEL: Determine PnL based on status
+      if (status === 'Sold' && salePrice !== null && salePrice > 0) {
+        // REALIZED: Actual sale happened
+        realizedPnL = (salePrice - exercisePrice) * shares;
+        pnl = realizedPnL;
+        pnlPercentage = cost > 0 ? (realizedPnL / cost) * 100 : 0;
+        totalCost += cost;
+        totalRealizedPnL += realizedPnL;
+      } else if (status === 'Sold' && (!salePrice || salePrice === 0)) {
+        // FALLBACK: Sold but no sale price - use current as estimate
+        realizedPnL = (currentPrice - exercisePrice) * shares;
+        pnl = realizedPnL;
+        pnlPercentage = cost > 0 ? (realizedPnL / cost) * 100 : 0;
+        totalCost += cost;
+        totalRealizedPnL += realizedPnL;
+      } else {
+        // UNREALIZED: Vested/Unvested/Exercised but not sold yet
+        // PnL = (current - exercise) × shares — CAN BE NEGATIVE
+        unrealizedPnL = (currentPrice - exercisePrice) * shares;
+        pnl = unrealizedPnL;
+        pnlPercentage = cost > 0 ? (unrealizedPnL / cost) * 100 : 0;
+        totalCost += cost;
+        totalUnrealizedPnL += unrealizedPnL;
+      }
 
       totalValue += value;
-      totalCost += cost;
 
       symbolPerformance[ticker] = {
         price: currentPrice,
@@ -212,20 +304,26 @@ function calculatePortfolioPerformance(holdings, quotes) {
         cost,
         pnl,
         pnlPercentage,
+        realizedPnL,
+        unrealizedPnL,
         dayChange,
         dayChangePercentage,
+        status,
       };
     }
   });
 
-  const totalPnL = totalValue - totalCost;
+  // UNIFIED TOTALS
+  const totalPnL = totalRealizedPnL + totalUnrealizedPnL;
   const pnlPercentage = totalCost > 0 ? (totalPnL / totalCost) * 100 : 0;
 
   return {
     totalValue,
-    totalCost,
-    totalPnL,
-    pnlPercentage,
+    totalCost,              // exercise_price × all shares
+    totalPnL,               // realized + unrealized
+    totalRealizedPnL,       // only from sales
+    totalUnrealizedPnL,     // can be negative
+    pnlPercentage,          // total return %
     symbolPerformance,
     lastUpdated: new Date(),
   };
@@ -413,6 +511,74 @@ function calculateMarketMetrics(data) {
   };
 }
 
+async function calculateSymbolPerformance(symbol, quotes = {}) {
+  const now = new Date();
+  const from = new Date();
+  from.setFullYear(from.getFullYear() - 1);
+
+  const history = await getHistoricalSeries(symbol, { from, to: now });
+  if (!history || !history.length) {
+    return null;
+  }
+
+  const first = history[0]?.close;
+  const last = history[history.length - 1]?.close;
+  if (!first || !last || first <= 0) {
+    return null;
+  }
+
+  const returnPct = ((last - first) / first) * 100;
+  const volatility = computeAnnualizedVolatility(history);
+  const quote = quotes[symbol];
+  const inferredCurrency = /\.NS$|\.BO$/i.test(symbol) ? 'INR' : 'USD';
+
+  return {
+    symbol,
+    name: SYMBOL_LABELS[symbol] || symbol,
+    price: quote?.price ?? last ?? null,
+    changePercent: quote?.changesPercentage ?? null,
+    return1y: Number(returnPct.toFixed(2)),
+    volatility: volatility ? Number(volatility.toFixed(2)) : null,
+    currency: inferredCurrency,
+  };
+}
+
+async function getMarketOutperformers(region = 'us') {
+  const config = MARKET_PERFORMER_SYMBOLS[region] || MARKET_PERFORMER_SYMBOLS.us;
+  const allSymbols = [...new Set(Object.values(config).flat())];
+  const quotes = await getRealTimeQuotes(allSymbols);
+
+  const categories = {};
+
+  for (const [category, symbols] of Object.entries(config)) {
+    const items = [];
+    for (const symbol of symbols) {
+      try {
+        const perf = await calculateSymbolPerformance(symbol, quotes);
+        if (perf) {
+          items.push(perf);
+        }
+      } catch (error) {
+        console.error(`[marketDataService] Unable to compute performance for ${symbol}:`, error.message);
+      }
+    }
+
+    categories[category] = {
+      label: CATEGORY_LABELS[category] || category,
+      items: items
+        .sort((a, b) => (b.return1y ?? -Infinity) - (a.return1y ?? -Infinity))
+        .slice(0, 3),
+    };
+  }
+
+  return {
+    region,
+    currency: region === 'india' ? 'INR' : 'USD',
+    categories,
+    lastUpdated: new Date().toISOString(),
+  };
+}
+
 module.exports = {
   getRealTimeQuotes,
   getHistoricalSeries,
@@ -423,5 +589,6 @@ module.exports = {
   computeSharpeRatio,
   calculatePortfolioPerformance,
   getInflationRate,
+  getMarketOutperformers,
 };
 

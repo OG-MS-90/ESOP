@@ -9,6 +9,7 @@ const { AuthenticationError, ValidationError } = require('../utils/errors');
 const { uploadLimiter } = require('../middleware/security');
 const { requireAuth } = require('../middleware/auth');
 const { transformEsopData } = require('../middleware/dataTransformer');
+const { validateCSV } = require('../middleware/csvValidator');
 
 // Configure multer
 const storage = multer.diskStorage({

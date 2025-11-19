@@ -93,15 +93,38 @@ async function buildSymbolHistoryInsights(tickers = []) {
 }
 
 /**
- * Normalize ESOP mongoose docs into simple holdings structure
+ * Normalize ESOP mongoose docs into holdings for unified PnL model
+ * 
+ * Maps ESOP records to holdings structure with:
+ * - exercisePrice: cost basis for PnL calculation
+ * - salePrice: actual sale price (null if not sold)
+ * - status: determines realized vs unrealized
  */
 function mapEsopToHoldings(esopDocs = []) {
   return esopDocs
     .map((doc) => {
       const ticker = doc.ticker;
-      const vested = doc.vested || doc.quantity || 0;
-      const exercisePrice = doc.exercisePrice || doc.price || 0;
-      return { ticker, vested, exercisePrice };
+      const vested =
+        typeof doc.vested === 'number'
+          ? doc.vested
+          : (doc.quantity || 0);
+      const status = doc.status || 'Vested';
+      const strikePrice = doc.strikePrice || doc.exercisePrice || doc.price || 0;
+      const exercisePrice = doc.exercisePrice || doc.price || strikePrice || 0;
+      
+      // Sale price only populated for sold shares
+      const salePrice = (status === 'Sold' && doc.salePrice) 
+        ? Number(doc.salePrice) 
+        : null;
+
+      return { 
+        ticker, 
+        vested, 
+        status, 
+        strikePrice,    // kept for backward compatibility
+        exercisePrice,  // primary cost basis
+        salePrice       // null unless actually sold
+      };
     })
     .filter((h) => h.ticker && h.vested > 0);
 }
@@ -145,15 +168,28 @@ async function buildAnalyticsSummary(userGoals, esopDocs) {
 
     const regionExposure = calculateRegionExposureFromHoldings(holdings);
 
+    const averageCurrentPrice = totalVestedShares > 0
+      ? portfolio.totalValue / totalVestedShares
+      : null;
+
+    const averageExercisePrice = totalVestedShares > 0
+      ? portfolio.totalCost / totalVestedShares
+      : null;
+
     const analyticsSummary = {
       esopOverview: {
         totalValue: portfolio.totalValue,
         totalCost: portfolio.totalCost,
         totalPnL: portfolio.totalPnL,
+        // UNIFIED MODEL: Realized from sales, Unrealized from holdings (can be negative)
+        totalRealizedPnL: portfolio.totalRealizedPnL,
+        totalUnrealizedPnL: portfolio.totalUnrealizedPnL,  // Changed from totalUnrealizedGain
         pnlPercentage: portfolio.pnlPercentage,
         totalPositions: perfEntries.length,
         totalVestedShares,
         totalUnvestedShares,
+        averageCurrentPrice,
+        averageExercisePrice,
         topPositions,
         lastUpdated: portfolio.lastUpdated,
       },

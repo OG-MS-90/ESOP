@@ -2,14 +2,15 @@
 const express = require("express");
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
+const PDFDocument = require('pdfkit');
 const { generateFinancialPlan } = require('../services/aiService');
 const Esop = require('../models/Esop');
 const { requireAuth } = require('../middleware/auth');
 const { buildAnalyticsSummary } = require('../services/analyticsService');
-const { calculateBenchmarkStats, getInflationRate } = require('../services/marketDataService');
+const { calculateBenchmarkStats, getInflationRate, getMarketOutperformers } = require('../services/marketDataService');
 const { buildProjectionSeries } = require('../services/projectionService');
 const { generateSuccessProbabilities } = require('../services/successProbabilityService');
-const { getRiskAdjustedAllocation } = require('../services/strategyService');
+const { getRiskAdjustedAllocation, calculateSuccessProbability } = require('../services/strategyService');
 
 const BENCHMARK_CONFIG = {
   india: {
@@ -26,6 +27,44 @@ const BENCHMARK_CONFIG = {
   },
 };
 
+// Lightweight ESOP analytics endpoint (real-time PnL + region exposure)
+router.get('/esop-analytics', requireAuth, async (req, res) => {
+  try {
+    const regionParam = (req.query.region || '').toString().toLowerCase();
+    const planningRegion = regionParam === 'us' ? 'us' : (regionParam === 'india' ? 'india' : 'india');
+
+    const esopDocs = await Esop.find({ userId: req.user._id });
+
+    const userGoals = {
+      planningRegion,
+    };
+
+    const analyticsSummary = await buildAnalyticsSummary(userGoals, esopDocs);
+
+    if (!analyticsSummary) {
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to build ESOP analytics summary',
+      });
+    }
+
+    const currency = planningRegion === 'india' ? 'INR' : 'USD';
+
+    res.json({
+      status: 'success',
+      planningRegion,
+      currency,
+      analyticsSummary,
+    });
+  } catch (error) {
+    console.error('[financialRoutes] Error in /financial/esop-analytics:', error.message);
+    res.status(500).json({
+      status: 'error',
+      message: error.message || 'Failed to load ESOP analytics',
+    });
+  }
+});
+
 // Live preview endpoint for dynamic form updates
 router.post("/preview", requireAuth, async (req, res) => {
   try {
@@ -41,10 +80,11 @@ router.post("/preview", requireAuth, async (req, res) => {
     
     // Get allocation from strategyService
     const allocation = getRiskAdjustedAllocation(planningRegion, riskTolerance);
-    
-    // Get benchmarks using existing service
-    const strategyService = require('../services/strategyService');
-    const benchmarks = strategyService.generateDetailedBenchmarks(planningRegion);
+
+    // Get live benchmarks using Yahoo Finance driven stats
+    const benchmarkStats = await calculateBenchmarkStats(planningRegion);
+    const primaryBenchmark = benchmarkStats?.benchmarks?.primary;
+    const secondaryBenchmark = benchmarkStats?.benchmarks?.secondary;
     
     // Calculate savings rate
     const income = monthlyIncome || 100000;
@@ -55,18 +95,19 @@ router.post("/preview", requireAuth, async (req, res) => {
     const regionName = planningRegion === 'us' ? 'US' : 'Indian';
     const riskLevel = riskTolerance === 'high' ? 'aggressive' : riskTolerance === 'medium' ? 'balanced' : 'conservative';
     
-    const aiSummary = `For a ${riskTolerance}-risk ${regionName} investor with ${savingsRate.toFixed(0)}% savings rate, we recommend ${allocation.equity}% equities, ${allocation.bonds}% bonds, targeting ${benchmarks.benchmarks.primary.cagr.toFixed(1)}% annual returns.`;
+    const primaryCagr = primaryBenchmark?.cagr ?? 0;
+    const aiSummary = `For a ${riskTolerance}-risk ${regionName} investor with ${savingsRate.toFixed(0)}% savings, this preview suggests ${allocation.equity}% equities and ${allocation.bonds}% bonds, anchored to ${primaryBenchmark?.name || primaryBenchmark?.symbol || 'the primary index'} with an estimated ${primaryCagr.toFixed(1)}% annualised return based on historical data.`;
     
     res.json({
       status: 'success',
       allocation,
       aiSummary,
-      expectedCagr: benchmarks.benchmarks.primary.cagr,
+      expectedCagr: primaryCagr,
       benchmarks: {
-        primary: benchmarks.benchmarks.primary.name,
-        secondary: benchmarks.benchmarks.secondary.name,
-        primaryCagr: benchmarks.benchmarks.primary.cagr,
-        secondaryCagr: benchmarks.benchmarks.secondary.cagr
+        primary: primaryBenchmark?.name || primaryBenchmark?.symbol || 'Primary benchmark',
+        secondary: secondaryBenchmark?.name || secondaryBenchmark?.symbol || 'Secondary benchmark',
+        primaryCagr,
+        secondaryCagr: secondaryBenchmark?.cagr ?? null
       },
       riskProfile: riskLevel,
       savingsRate: savingsRate.toFixed(1)
@@ -317,13 +358,55 @@ router.post("/generate-plan", requireAuth, async (req, res) => {
 
       const successProbability = generateSuccessProbabilities(esopData, userGoals);
 
+      // Primary headline comes from the Monte Carlo grid for the chosen risk & horizon,
+      // with a heuristic fallback when data is missing.
+      const income = userGoals.monthlyIncome || 0;
+      const expenses = userGoals.monthlyExpenses || 0;
+      const savingsRate = income > 0 ? ((income - expenses) / income) * 100 : 0;
+      const liquidityRatio = userGoals.emergencyFundMonths || 0;
+
+      const riskKey = userGoals.riskTolerance === 'low'
+        ? 'lowRisk'
+        : userGoals.riskTolerance === 'medium'
+        ? 'mediumRisk'
+        : 'highRisk';
+
+      const horizon = userGoals.investmentHorizon || 10;
+      let horizonKey = 'year10';
+      if (horizon <= 5) horizonKey = 'year5';
+      else if (horizon <= 10) horizonKey = 'year10';
+      else if (horizon <= 15) horizonKey = 'year15';
+      else horizonKey = 'year20';
+
+      const gridSuccess = successProbability?.[riskKey]?.[horizonKey];
+
+      const heuristicSuccess = calculateSuccessProbability({
+        savingsRate,
+        riskProfile: userGoals.riskTolerance,
+        horizonYears: userGoals.investmentHorizon,
+        liquidityRatio,
+      });
+
+      const headlineSuccess =
+        typeof gridSuccess === 'number' ? Math.round(gridSuccess) : heuristicSuccess;
+
       const planWithAnalytics = {
         ...plan,
+        expectedCagr,
+        riskProfile: userGoals.riskTolerance,
         analyticsSummary,
         marketContext,
         projections,
         successProbability,
+        headlineSuccessProbability: headlineSuccess,
       };
+
+      try {
+        const marketLeaders = await getMarketOutperformers(userGoals.planningRegion);
+        planWithAnalytics.marketLeaders = marketLeaders;
+      } catch (marketError) {
+        console.error('[financialRoutes] Failed to fetch market outperformers:', marketError.message);
+      }
 
       // Generate unique wealth manager ID
       const wealthManagerId = uuidv4();
